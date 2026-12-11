@@ -8,6 +8,10 @@ Este módulo implementa la Speed Layer de la Arquitectura Lambda.
 - Utiliza un modelo de Machine Learning (Isolation Forest) desde MLflow.
 - Implementa una VENTANA DESLIZANTE para análisis continuo.
 - Provee inmediatez en la detección de eventos críticos.
+- Procesa el stream en MICRO-LOTES: lee varios mensajes de Kafka a la vez,
+  evalúa todas sus ventanas con una sola llamada a model.predict() y las
+  guarda con un solo INSERT y un solo commit. Así el detector sostiene
+  varios pacientes simultáneos sin acumular rezago.
 """
 
 import json
@@ -21,6 +25,7 @@ from mlflow.tracking import MlflowClient
 import psycopg2
 from kafka import KafkaConsumer
 from collections import deque
+from psycopg2.extras import execute_values
 from dotenv import load_dotenv
 
 # Cargar variables de entorno
@@ -40,6 +45,13 @@ DB_CONFIG = {
 
 # Parámetros del modelo
 WINDOW_SIZE = 100  # Debe coincidir con el entrenamiento en batch/train_model.py
+
+# Parámetros de micro-lotes
+# SPEED_MAX_BATCH: máximo de mensajes que se leen y evalúan juntos.
+# SPEED_POLL_MS: espera máxima de poll() cuando no hay mensajes. Acota la
+# latencia extra que agrega el micro-lote cuando el flujo es lento.
+SPEED_MAX_BATCH = int(os.getenv("SPEED_MAX_BATCH", "500"))
+SPEED_POLL_MS = int(os.getenv("SPEED_POLL_MS", "200"))
 
 # --- GESTIÓN DE MODELO ---
 def load_latest_model():
@@ -126,12 +138,102 @@ class DatabaseManager:
                     pass
                 self.conn = None
 
+    def save_anomalies_batch(self, rows):
+        """
+        Guarda un micro-lote completo con un solo INSERT y un solo commit.
+
+        rows: lista de tuplas (patient_id, timestamp, ecg_value, is_anomaly).
+        Si la conexión se cae, se reconecta y se reintenta una vez para no
+        perder el lote. Devuelve el número de filas guardadas.
+        """
+        if not rows:
+            return 0
+        for intento in (1, 2):
+            try:
+                conn = self.get_connection()
+                with conn.cursor() as cur:
+                    execute_values(
+                        cur,
+                        "INSERT INTO cardiac_anomalies (patient_id, timestamp, ecg_value, is_anomaly) VALUES %s",
+                        rows,
+                        page_size=len(rows),
+                    )
+                conn.commit()
+                return len(rows)
+            except Exception as e:
+                print(f"Error guardando lote de {len(rows)} filas en DB (intento {intento}): {e}")
+                if self.conn:
+                    try:
+                        self.conn.close()
+                    except Exception:
+                        pass
+                    self.conn = None
+        return 0
+
     def close(self):
         if self.conn and not self.conn.closed:
             try:
                 self.conn.close()
             except Exception:
                 pass
+
+# --- VENTANAS DESLIZANTES POR PACIENTE ---
+class SlidingWindows:
+    """
+    Mantiene una ventana deslizante independiente por paciente.
+
+    add_batch() recibe los mensajes de un micro-lote en el orden de llegada
+    y devuelve una fila por cada mensaje cuya ventana ya está completa, con
+    el mismo contenido que tendría si se procesara mensaje por mensaje.
+    """
+    def __init__(self, window_size=WINDOW_SIZE):
+        self.window_size = window_size
+        self.buffers = {}
+
+    def add_batch(self, messages):
+        windows = []
+        meta = []
+        for data in messages:
+            p_id = data['patient_id']
+            val = data['ecg_value']
+            buf = self.buffers.get(p_id)
+            if buf is None:
+                buf = deque(maxlen=self.window_size)
+                self.buffers[p_id] = buf
+            buf.append(val)
+            if len(buf) == self.window_size:
+                windows.append(list(buf))
+                meta.append((p_id, data['timestamp'], val))
+        if not windows:
+            return np.empty((0, self.window_size)), []
+        return np.asarray(windows, dtype=float), meta
+
+
+def evaluate_batch(model, windows, meta):
+    """
+    Evalúa todas las ventanas del micro-lote con una sola llamada al modelo.
+    Isolation Forest devuelve -1 para anomalía y 1 para normal.
+    Devuelve filas listas para guardar: (patient_id, timestamp, ecg_value, is_anomaly).
+    """
+    if len(meta) == 0:
+        return []
+    predictions = model.predict(windows)
+    return [
+        (p_id, ts, val, bool(pred == -1))
+        for (p_id, ts, val), pred in zip(meta, predictions)
+    ]
+
+
+def process_batch(model, windows_state, db, messages):
+    """Ventanas -> inferencia vectorizada -> alertas -> escritura por lote."""
+    windows, meta = windows_state.add_batch(messages)
+    rows = evaluate_batch(model, windows, meta)
+    for p_id, ts, val, is_anomaly in rows:
+        if is_anomaly:
+            print(f"🚨 ANOMALÍA DETECTADA | Paciente: {p_id} | Valor: {val:.4f}")
+    db.save_anomalies_batch(rows)
+    return rows
+
 
 # --- PROCESAMIENTO STREAMING ---
 def run_anomaly_detector():
@@ -143,54 +245,40 @@ def run_anomaly_detector():
     db = DatabaseManager(DB_CONFIG)
     db.init_table()
 
-    print(f"[SPEED LAYER] Escuchando stream en {TOPIC_INPUT}...")
-    
+    print(f"[SPEED LAYER] Escuchando stream en {TOPIC_INPUT} "
+          f"(micro-lotes de hasta {SPEED_MAX_BATCH} mensajes, poll {SPEED_POLL_MS} ms)...")
+
     try:
         consumer = KafkaConsumer(
             TOPIC_INPUT,
             bootstrap_servers=[KAFKA_BROKER],
             value_deserializer=lambda m: json.loads(m.decode('utf-8')),
-            auto_offset_reset='latest' # En la Speed Layer nos interesa lo más reciente
+            auto_offset_reset='latest',  # En la Speed Layer nos interesa lo más reciente
+            max_poll_records=SPEED_MAX_BATCH
         )
     except Exception as e:
         print(f"❌ Error conectando a Kafka: {e}")
         db.close()
         return
 
-    # Diccionario para mantener ventanas deslizantes por paciente
-    # Permite escalar a múltiples sensores simultáneos
-    patient_buffers = {}
+    # Ventanas deslizantes por paciente (permite escalar a múltiples sensores)
+    windows_state = SlidingWindows(WINDOW_SIZE)
 
     try:
-        for message in consumer:
-            data = message.value
-            p_id = data['patient_id']
-            val = data['ecg_value']
-            ts = data['timestamp']
-
-            if p_id not in patient_buffers:
-                patient_buffers[p_id] = deque(maxlen=WINDOW_SIZE)
-            
-            # Agregar a la ventana deslizante
-            patient_buffers[p_id].append(val)
-
-            # Cuando la ventana está llena, realizamos la inferencia
-            if len(patient_buffers[p_id]) == WINDOW_SIZE:
-                # Convertir buffer a formato esperado por el modelo (1, WINDOW_SIZE)
-                input_data = np.array(list(patient_buffers[p_id])).reshape(1, -1)
-                
-                # Predict: Isolation Forest devuelve -1 para anomalía, 1 para normal
-                prediction = model.predict(input_data)
-                is_anomaly = bool(prediction[0] == -1)
-
-                if is_anomaly:
-                    print(f"🚨 ANOMALÍA DETECTADA | Paciente: {p_id} | Valor: {val:.4f}")
-                
-                # Guardamos el resultado en la Serving Layer a través de la conexión persistente
-                db.save_anomaly(p_id, ts, val, is_anomaly)
+        while True:
+            polled = consumer.poll(timeout_ms=SPEED_POLL_MS, max_records=SPEED_MAX_BATCH)
+            if not polled:
+                continue
+            # Una sola partición en el topic: se conserva el orden de llegada
+            messages = [record.value for records in polled.values() for record in records]
+            process_batch(model, windows_state, db, messages)
     except KeyboardInterrupt:
         print("\n[SPEED LAYER] Deteniendo detector...")
     finally:
+        try:
+            consumer.close()
+        except Exception:
+            pass
         db.close()
 
 if __name__ == "__main__":
