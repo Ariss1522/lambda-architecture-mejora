@@ -226,6 +226,25 @@ ORDER BY fecha DESC;
 
 ---
 
+## ⚡ Speed Layer en micro-lotes
+
+El detector (`streaming/anomaly_detector.py`) lee de Kafka en micro-lotes, evalúa todas las ventanas del lote con una sola llamada a `model.predict()` y las guarda en PostgreSQL con un solo `INSERT` y un solo `commit`. El resultado por muestra es el mismo que al procesar mensaje por mensaje, pero el detector sostiene varios pacientes simultáneos sin acumular rezago.
+
+| Variable | Valor por defecto | Efecto |
+| :--- | :--- | :--- |
+| `SPEED_MAX_BATCH` | `500` | Máximo de mensajes evaluados juntos. |
+| `SPEED_POLL_MS` | `200` | Espera máxima de `poll()` cuando no llegan mensajes. Acota la latencia que agrega el lote. |
+
+Para comprobar el rezago con varios sensores:
+
+```bash
+python tools/sensores_multiples.py --pacientes 3      # terminal 1
+python tools/medir_rezago.py --duracion 100           # terminal 2
+python -m pytest tests -v                             # pruebas
+```
+
+---
+
 ## 📝 Justificación Arquitectónica
 
 Este proyecto se adhiere a los pilares fundamentales de la Arquitectura Lambda:
